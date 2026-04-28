@@ -1,122 +1,169 @@
 import os
 import json
-import time
-import random
 import logging
 import google.generativeai as genai
+from google.api_core.exceptions import (
+    ResourceExhausted, 
+    DeadlineExceeded, 
+    ServiceUnavailable, 
+    GoogleAPIError,
+    InternalServerError
+)
+from groq import Groq
 from dotenv import load_dotenv
-
-# Configure logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
 
 load_dotenv()
 
-API_KEY = os.getenv("GOOGLE_API_KEY")
+# Configure logging to track fallbacks
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-if not API_KEY:
-    raise Exception("GOOGLE_API_KEY not found in .env file")
+# --- Initialize API Keys ---
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
-genai.configure(api_key=API_KEY)
-model = genai.GenerativeModel("gemini-2.0-flash")
+if not GOOGLE_API_KEY:
+    logger.warning("GOOGLE_API_KEY missing. Primary model will fail.")
+if not GROQ_API_KEY:
+    logger.warning("GROQ_API_KEY missing. Fallback model will fail.")
 
-def call_gemini_with_retry(prompt: str, max_retries: int = 3, base_delay: int = 2) -> str:
-    """
-    Calls the Gemini API with exponential backoff retry logic.
-    Catches 429 Quota Exceeded and Resource Exhausted errors.
-    """
-    for attempt in range(max_retries):
-        try:
-            # Using generation_config to ensure JSON output if supported by the SDK version
-            response = model.generate_content(
-                prompt,
-                generation_config=genai.types.GenerationConfig(
-                    response_mime_type="application/json",
-                )
-            )
-            return response.text
-        except Exception as e:
-            error_msg = str(e).lower()
-            # Check if error is related to quota, rate limits, or 429 status
-            is_quota_error = "429" in error_msg or "quota" in error_msg or "resource exhausted" in error_msg
-            
-            if is_quota_error:
-                if attempt < max_retries - 1:
-                    # Exponential backoff with jitter
-                    wait_time = (base_delay ** attempt) + random.uniform(0, 1)
-                    logger.warning(f"Gemini API Quota Exceeded (429). Retrying in {wait_time:.2f}s... (Attempt {attempt + 1}/{max_retries})")
-                    time.sleep(wait_time)
-                else:
-                    logger.error(f"Gemini API Quota Exceeded. Max retries ({max_retries}) reached. Error: {e}")
-                    raise e
-            else:
-                logger.error(f"Unexpected Gemini API error: {e}")
-                raise e
+# --- Initialize Models ---
+if GOOGLE_API_KEY:
+    genai.configure(api_key=GOOGLE_API_KEY)
+    gemini_model = genai.GenerativeModel('gemini-3.1-flash-lite-preview')
+
+if GROQ_API_KEY:
+    groq_client = Groq(api_key=GROQ_API_KEY)
+
+GROQ_MODEL = "llama-3.1-8b-instant"
+
+def _parse_json_response(text: str) -> dict:
+    """Utility to safely extract JSON from model outputs."""
+    clean_text = text.strip()
+    if clean_text.startswith("```json"):
+        clean_text = clean_text[7:]
+    elif clean_text.startswith("```"):
+        clean_text = clean_text[3:]
+    if clean_text.endswith("```"):
+        clean_text = clean_text[:-3]
+    return json.loads(clean_text.strip())
 
 
-def extract_incident_data(text: str):
+# -----------------------------
+# INCIDENT EXTRACTION
+# -----------------------------
+def extract_incident_data(text: str, image_base64: str = None):
     prompt = f"""
-You are an emergency response AI.
+Extract disaster data from the text and attached image (if provided).
 
-Extract structured disaster information.
-
-Return ONLY JSON:
+Return ONLY valid JSON:
 {{
   "disaster_type": "",
   "urgency_level": "Low | Medium | High | Critical",
-  "people_affected": number,
+  "people_affected": 0,
   "resources_needed": [],
-  "priority_score": number (0-100)
+  "priority_score": 0
 }}
 
 TEXT:
 {text}
 """
-
     try:
-        response_text = call_gemini_with_retry(prompt)
-        return json.loads(response_text)
+        # TRY PRIMARY: Google Gemini
+        logger.info("Extracting incident data via Primary Model (Gemini)")
+        
+        # Format image for Gemini if one was uploaded
+        contents = [prompt]
+        if image_base64:
+            clean_b64 = image_base64.split(",")[-1] if "," in image_base64 else image_base64
+            contents.append({"mime_type": "image/jpeg", "data": clean_b64})
 
-    except Exception as e:
-        logger.error(f"Fallback triggered for extract_incident_data due to error: {e}")
-        # Safe fallback mock response to prevent backend from crashing during the demo
-        return {
-            "disaster_type": "Unknown",
-            "urgency_level": "High",
-            "people_affected": 0,
-            "resources_needed": ["Help needed"],
-            "priority_score": 50,
-            "error": "Failed to connect to AI service. Using safe fallback.",
-            "original_error": str(e)
-        }
+        response = gemini_model.generate_content(
+            contents,
+            generation_config=genai.types.GenerationConfig(
+                response_mime_type="application/json",
+            )
+        )
+        return json.loads(response.text)
+        
+    except (ResourceExhausted, DeadlineExceeded, ServiceUnavailable, GoogleAPIError, InternalServerError, Exception) as api_err:
+        logger.warning(f"Gemini API failure ({type(api_err).__name__}): {api_err}. Triggering Groq Fallback.")
+        
+        # FALLBACK: Groq (Text Only processing)
+        try:
+            response = groq_client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                response_format={"type": "json_object"}
+            )
+            return _parse_json_response(response.choices[0].message.content)
+            
+        except Exception as e:
+            logger.error(f"Groq Fallback also failed: {e}")
+            return {
+                "disaster_type": "Unknown",
+                "urgency_level": "High",
+                "people_affected": 0,
+                "resources_needed": [],
+                "priority_score": 50,
+                "error": str(e)
+            }
 
 
+# -----------------------------
+# VERIFICATION (SAFE MODEL FIX)
+# -----------------------------
 def verify_proof_of_help(image_base64: str, task_description: str):
-    # Note: image_base64 should be converted to a proper format for Vision models if used.
-    # We are preserving the existing prompt structure while adding the robustness needed.
     prompt = f"""
-Verify if this task was completed.
+Verify volunteer task completion based on the evidence provided.
 
 Task: {task_description}
 
-Return JSON:
+Return ONLY JSON:
 {{
-  "verified": true/false,
-  "confidence": number,
+  "verified": true,
+  "confidence": 0.0,
   "reason": ""
 }}
 """
-
     try:
-        response_text = call_gemini_with_retry(prompt)
-        return json.loads(response_text)
+        # TRY PRIMARY: Google Gemini (Native Multimodal Support)
+        logger.info("Verifying proof via Primary Model (Gemini)")
+        
+        # Format image for Gemini
+        image_parts = []
+        if image_base64:
+            clean_b64 = image_base64.split(",")[-1] if "," in image_base64 else image_base64
+            # Defaulting to image/jpeg; Gemini will auto-infer if the base64 structure is standard
+            image_parts = [{"mime_type": "image/jpeg", "data": clean_b64}]
 
-    except Exception as e:
-        logger.error(f"Fallback triggered for verify_proof_of_help due to error: {e}")
-        # Safe fallback mock response to prevent backend from crashing during the demo
-        return {
-            "verified": False,
-            "confidence": 0,
-            "reason": "AI verification failed due to quota/connectivity issues. Defaulting to unverified.",
-            "original_error": str(e)
-        }
+        contents = [prompt] + image_parts
+        
+        response = gemini_model.generate_content(
+            contents,
+            generation_config=genai.types.GenerationConfig(
+                response_mime_type="application/json",
+            )
+        )
+        return json.loads(response.text)
+
+    except (ResourceExhausted, DeadlineExceeded, ServiceUnavailable, GoogleAPIError, InternalServerError, Exception) as api_err:
+        logger.warning(f"Gemini API failure ({type(api_err).__name__}): {api_err}. Triggering Groq Fallback.")
+        
+        # FALLBACK: Groq 
+        # (Llama-3.1-8b is a text model, mimicking original logic where it parses without image)
+        try:
+            response = groq_client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                response_format={"type": "json_object"}
+            )
+            return _parse_json_response(response.choices[0].message.content)
+            
+        except Exception as e:
+            logger.error(f"Groq Fallback also failed: {e}")
+            return {
+                "verified": False,
+                "confidence": 0,
+                "reason": str(e)
+            }
